@@ -7,7 +7,8 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const config = require('./config');
-const { seed } = require('./db/seed');
+const { isPostgres, ping, closeDb } = require('./db/connection');
+const { wrapRouter } = require('./utils/expressAsync');
 
 const authRoutes = require('./routes/auth');
 const syllabusRoutes = require('./routes/syllabus');
@@ -19,14 +20,15 @@ const analyticsRoutes = require('./routes/analytics');
 const adminRoutes = require('./routes/admin');
 const { router: platformRoutes } = require('./routes/platform');
 
-// Ensure schema + official CSE218 syllabus are initialized on boot
-seed();
-
 const app = express();
+
+if (config.NODE_ENV === 'production') {
+  app.set('trust proxy', 1);
+}
 
 app.use(
   helmet({
-    contentSecurityPolicy: false, // Allows YouTube iframe embeds & KaTeX fonts cleanly
+    contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
   })
 );
@@ -50,7 +52,6 @@ app.use(cookieParser());
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
-// Rate limiting on auth & code execution endpoints
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 80,
@@ -73,26 +74,42 @@ const codeLimiter = rateLimit({
   message: { error: 'Execution rate limit exceeded. Please wait before running again.' },
 });
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'Quantum Learning Hub (CSE218)', timestamp: new Date().toISOString() });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const dbOk = await ping();
+    res.json({
+      status: dbOk ? 'ok' : 'degraded',
+      service: 'Quantum Learning Hub (CSE218)',
+      db_engine: isPostgres() ? 'postgres' : 'sqlite',
+      db_ok: dbOk,
+      timestamp: new Date().toISOString(),
+    });
+  } catch {
+    res.status(503).json({
+      status: 'error',
+      service: 'Quantum Learning Hub (CSE218)',
+      db_engine: isPostgres() ? 'postgres' : 'sqlite',
+      db_ok: false,
+      timestamp: new Date().toISOString(),
+    });
+  }
 });
 
 app.use('/api/auth/verify-email', verificationLimiter);
 app.use('/api/auth/resend-verification', verificationLimiter);
 app.use('/api/auth/forgot-password', verificationLimiter);
 app.use('/api/auth/reset-password', verificationLimiter);
-app.use('/api/auth', authLimiter, authRoutes);
-app.use('/api/syllabus', syllabusRoutes);
-app.use('/api/practice', practiceRoutes);
-app.use('/api/games', gamesRoutes);
+app.use('/api/auth', authLimiter, wrapRouter(authRoutes));
+app.use('/api/syllabus', wrapRouter(syllabusRoutes));
+app.use('/api/practice', wrapRouter(practiceRoutes));
+app.use('/api/games', wrapRouter(gamesRoutes));
 app.use('/api/submissions/code', codeLimiter);
-app.use('/api/submissions', submissionsRoutes);
-app.use('/api/evaluations', evaluationsRoutes);
-app.use('/api/analytics', analyticsRoutes);
-app.use('/api/admin', adminRoutes);
-app.use('/api/platform', platformRoutes);
+app.use('/api/submissions', wrapRouter(submissionsRoutes));
+app.use('/api/evaluations', wrapRouter(evaluationsRoutes));
+app.use('/api/analytics', wrapRouter(analyticsRoutes));
+app.use('/api/admin', wrapRouter(adminRoutes));
+app.use('/api/platform', wrapRouter(platformRoutes));
 
-// Serve built frontend in production / unified mode
 if (fs.existsSync(config.CLIENT_DIST)) {
   app.use(express.static(config.CLIENT_DIST));
   app.get('*', (req, res, next) => {
@@ -101,12 +118,35 @@ if (fs.existsSync(config.CLIENT_DIST)) {
   });
 }
 
-// Error handler
 app.use((err, _req, res, _next) => {
-  console.error('[Server Error]', err);
-  res.status(err.status || 500).json({ error: err.message || 'Internal server error.' });
+  console.error('[Server Error]', err?.message || err);
+  res.status(err?.status || 500).json({ error: err?.message || 'Internal server error.' });
 });
 
-app.listen(config.PORT, () => {
-  console.log(`Quantum Learning Hub API running at http://localhost:${config.PORT}`);
+async function bootstrap() {
+  if (isPostgres()) {
+    await ping();
+    console.log('Connected to Supabase PostgreSQL (strict TLS enabled). Skipping SQLite seed.');
+  } else {
+    const { seed } = require('./db/seed');
+    seed();
+  }
+
+  const server = app.listen(config.PORT, () => {
+    console.log(`Quantum Learning Hub API running at http://localhost:${config.PORT} [${isPostgres() ? 'postgres' : 'sqlite'}]`);
+  });
+
+  const shutdown = async () => {
+    server.close(async () => {
+      await closeDb().catch(() => {});
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+bootstrap().catch((err) => {
+  console.error('[Bootstrap Error]', err?.message || err);
+  process.exit(1);
 });

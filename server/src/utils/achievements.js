@@ -1,37 +1,39 @@
-const { getDb } = require('../db/connection');
+const db = require('../db/connection');
 
-function tryAwardAchievement(userId, code) {
-  const db = getDb();
-  const ach = db.prepare(`SELECT id, xp_bonus, title FROM achievements WHERE code = ?`).get(code);
+async function tryAwardAchievement(userId, code) {
+  const ach = await db.get(`SELECT id, xp_bonus, title FROM achievements WHERE code = ?`, [code]);
   if (!ach) return null;
-  const existing = db
-    .prepare(`SELECT id FROM student_achievements WHERE user_id = ? AND achievement_id = ?`)
-    .get(userId, ach.id);
+  const existing = await db.get(
+    `SELECT id FROM student_achievements WHERE user_id = ? AND achievement_id = ?`,
+    [Number(userId), Number(ach.id)]
+  );
   if (existing) return null;
-  db.prepare(`INSERT INTO student_achievements (user_id, achievement_id) VALUES (?, ?)`).run(userId, ach.id);
-  db.prepare(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`).run(ach.xp_bonus, userId);
+  await db.run(
+    `INSERT INTO student_achievements (user_id, achievement_id) VALUES (?, ?) ON CONFLICT DO NOTHING`,
+    [Number(userId), Number(ach.id)]
+  );
+  await db.run(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`, [Number(ach.xp_bonus), Number(userId)]);
   return ach;
 }
 
-function checkXpMilestone(userId) {
-  const db = getDb();
-  const u = db.prepare(`SELECT xp_points FROM users WHERE id = ?`).get(userId);
-  if (u && u.xp_points >= 500) {
+async function checkXpMilestone(userId) {
+  const u = await db.get(`SELECT xp_points FROM users WHERE id = ?`, [Number(userId)]);
+  if (u && Number(u.xp_points) >= 500) {
     return tryAwardAchievement(userId, 'SCHOLAR_500');
   }
   return null;
 }
 
-function checkUnitMastery(userId, unitId) {
-  const db = getDb();
-  const total = db.prepare(`SELECT COUNT(*) AS c FROM topics WHERE unit_id = ? AND is_published = 1`).get(unitId).c;
-  const done = db
-    .prepare(
-      `SELECT COUNT(*) AS c FROM progress_records pr
-       JOIN topics t ON t.id = pr.topic_id
-       WHERE pr.user_id = ? AND t.unit_id = ? AND pr.status = 'completed'`
-    )
-    .get(userId, unitId).c;
+async function checkUnitMastery(userId, unitId) {
+  const totalRow = await db.get(`SELECT COUNT(*) AS c FROM topics WHERE unit_id = ? AND is_published = 1`, [Number(unitId)]);
+  const doneRow = await db.get(
+    `SELECT COUNT(*) AS c FROM progress_records pr
+     JOIN topics t ON t.id = pr.topic_id
+     WHERE pr.user_id = ? AND t.unit_id = ? AND pr.status = 'completed'`,
+    [Number(userId), Number(unitId)]
+  );
+  const total = Number(totalRow?.c || 0);
+  const done = Number(doneRow?.c || 0);
   if (total > 0 && done >= total) {
     return tryAwardAchievement(userId, 'UNIT_MASTER');
   }

@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { JWT_SECRET, JWT_EXPIRES_SEC } = require('../config');
-const { getDb } = require('../db/connection');
+const { run } = require('../db/connection');
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -73,34 +73,30 @@ function verifyToken(token) {
 }
 
 function logAudit(actorId, action, entityType, entityId = null, details = {}, req = null) {
-  try {
-    const db = getDb();
-    db.prepare(
-      `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details_json, ip_address)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
+  run(
+    `INSERT INTO audit_logs (actor_id, action, entity_type, entity_id, details_json, ip_address)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
       actorId || null,
       action,
       entityType,
       entityId !== null ? String(entityId) : null,
       JSON.stringify(details || {}),
-      req ? req.ip || req.socket?.remoteAddress || null : null
-    );
-  } catch {
+      req ? req.ip || req.socket?.remoteAddress || null : null,
+    ]
+  ).catch(() => {
     // Do not break business flow if audit insert fails
-  }
+  });
 }
 
 function logActivity(userId, activityType, description, unitId = null, topicId = null, metadata = {}) {
-  try {
-    const db = getDb();
-    db.prepare(
-      `INSERT INTO learning_activity (user_id, unit_id, topic_id, activity_type, description, metadata_json)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(userId, unitId, topicId, activityType, description, JSON.stringify(metadata || {}));
-  } catch {
+  run(
+    `INSERT INTO learning_activity (user_id, unit_id, topic_id, activity_type, description, metadata_json)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [userId, unitId, topicId, activityType, description, JSON.stringify(metadata || {})]
+  ).catch(() => {
     // Ignore non-critical activity log errors
-  }
+  });
 }
 
 function isValidEmail(email) {
@@ -158,7 +154,8 @@ function sanitizeText(value, maxLen = 5000) {
 }
 
 function safeJsonParse(str, fallback = []) {
-  if (!str) return fallback;
+  if (str === null || str === undefined || str === '') return fallback;
+  if (typeof str === 'object') return str;
   try {
     return JSON.parse(str);
   } catch {

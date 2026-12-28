@@ -1,8 +1,8 @@
 const express = require('express');
 const crypto = require('node:crypto');
-const { getDb } = require('../db/connection');
+const db = require('../db/connection');
 const { requireAuth, requireRole } = require('../middleware/auth');
-const { logAudit, logActivity, maskStudentId } = require('../utils/security');
+const { logAudit, logActivity, maskStudentId, safeJsonParse } = require('../utils/security');
 const { tryAwardAchievement, checkXpMilestone } = require('../utils/achievements');
 const { generateChallengeConfig, validateDynamicChallenge } = require('../utils/challengeEngine');
 const { SEQUENTIAL_LEVELS } = require('../data/sequentialGames');
@@ -335,246 +335,170 @@ function validateChallengeAction(gameKey, challenge, payload = {}) {
 }
 
 // ---------- ROUTES ----------
-router.get('/', requireAuth, (req, res) => {
-  const db = getDb();
+router.get('/', requireAuth, async (req, res) => {
   const isStaff = ['faculty', 'admin'].includes(req.user.role);
-  const games = db
-    .prepare(
-      `SELECT g.*, u.unit_number, u.title AS unit_title
-       FROM games g JOIN units u ON u.id = g.unit_id
-       ${isStaff ? '' : 'WHERE g.is_enabled = 1'}
-       ORDER BY g.id ASC`
-    )
-    .all();
+  const games = await db.all(
+    `SELECT g.*, u.unit_number, u.title AS unit_title
+     FROM games g JOIN units u ON u.id = g.unit_id
+     ${isStaff ? '' : 'WHERE g.is_enabled = 1'}
+     ORDER BY g.id ASC`
+  );
 
-  const enriched = games.map((g) => {
+  const enriched = [];
+  for (const g of games) {
     const def = ARENA_GAMES[g.game_key] || { challenges: [] };
-    const stats = db
-      .prepare(
-        `SELECT COUNT(*) AS attempts, COALESCE(MAX(score), 0) AS best_score,
-                COALESCE(SUM(xp_earned), 0) AS total_xp,
-                SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END) AS completions
-         FROM game_sessions WHERE user_id = ? AND game_id = ?`
-      )
-      .get(req.user.id, g.id);
+    const stats = await db.get(
+      `SELECT COUNT(*) AS attempts, COALESCE(MAX(score), 0) AS best_score,
+              COALESCE(SUM(xp_earned), 0) AS total_xp,
+              COALESCE(SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END), 0) AS completions
+       FROM game_sessions WHERE user_id = ? AND game_id = ?`,
+      [req.user.id, g.id]
+    );
+    const passedChallenges = (
+      await db.all(`SELECT DISTINCT challenge_id FROM game_attempts WHERE user_id = ? AND game_id = ? AND is_correct = 1`, [req.user.id, g.id])
+    ).map((r) => r.challenge_id);
+    const tplCount = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [g.id])).c || 0);
+    const maxCycleRow = await db.get(`SELECT COALESCE(MAX(cycle_number), 1) AS cyc FROM game_challenge_history WHERE user_id = ? AND game_id = ?`, [req.user.id, g.id]);
+    const currentCycle = Number(maxCycleRow?.cyc || 1);
+    const playedInCycle = Number((await db.get(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`, [req.user.id, g.id, currentCycle])).c || 0);
+    const totalCompletedDynamic = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ?`, [req.user.id, g.id])).c || 0);
+    const categories = await db.all(`SELECT category, COUNT(*) AS count FROM game_challenge_templates WHERE game_id = ? AND is_active = 1 GROUP BY category ORDER BY category`, [g.id]);
+    const activeSession = await db.get(`SELECT id FROM game_challenge_sessions WHERE user_id = ? AND game_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1`, [req.user.id, g.id]);
 
-    const passedChallenges = db
-      .prepare(
-        `SELECT DISTINCT challenge_id FROM game_attempts
-         WHERE user_id = ? AND game_id = ? AND is_correct = 1`
-      )
-      .all(req.user.id, g.id)
-      .map((r) => r.challenge_id);
+    enriched.push({
+      ...g, is_enabled: Boolean(g.is_enabled), challenge_count: def.challenges.length,
+      challenges: def.challenges, passed_challenge_ids: passedChallenges,
+      template_count: tplCount, current_cycle: currentCycle, played_in_cycle: playedInCycle,
+      total_dynamic_completed: totalCompletedDynamic, has_active_dynamic: Boolean(activeSession),
+      categories, user_stats: stats,
+    });
+  }
 
-    const tplCount = db
-      .prepare(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`)
-      .get(g.id).c;
-    const maxCycleRow = db
-      .prepare(`SELECT COALESCE(MAX(cycle_number), 1) AS cyc FROM game_challenge_history WHERE user_id = ? AND game_id = ?`)
-      .get(req.user.id, g.id);
-    const currentCycle = maxCycleRow.cyc || 1;
-    const playedInCycle = db
-      .prepare(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`)
-      .get(req.user.id, g.id, currentCycle).c;
-    const totalCompletedDynamic = db
-      .prepare(`SELECT COUNT(*) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ?`)
-      .get(req.user.id, g.id).c;
-    const categories = db
-      .prepare(`SELECT category, COUNT(*) AS count FROM game_challenge_templates WHERE game_id = ? AND is_active = 1 GROUP BY category ORDER BY category`)
-      .all(g.id);
-    const activeSession = db
-      .prepare(`SELECT id FROM game_challenge_sessions WHERE user_id = ? AND game_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1`)
-      .get(req.user.id, g.id);
+  const achievements = await db.all(
+    `SELECT a.*, CASE WHEN sa.id IS NOT NULL THEN 1 ELSE 0 END AS earned, sa.earned_at
+     FROM achievements a
+     LEFT JOIN student_achievements sa ON sa.achievement_id = a.id AND sa.user_id = ?
+     ORDER BY a.id ASC`,
+    [req.user.id]
+  );
 
-    return {
-      ...g,
-      is_enabled: Boolean(g.is_enabled),
-      challenge_count: def.challenges.length,
-      challenges: def.challenges,
-      passed_challenge_ids: passedChallenges,
-      template_count: tplCount,
-      current_cycle: currentCycle,
-      played_in_cycle: playedInCycle,
-      total_dynamic_completed: totalCompletedDynamic,
-      has_active_dynamic: Boolean(activeSession),
-      categories,
-      user_stats: stats,
-    };
-  });
-
-  const achievements = db
-    .prepare(
-      `SELECT a.*, CASE WHEN sa.id IS NOT NULL THEN 1 ELSE 0 END AS earned, sa.earned_at
-       FROM achievements a
-       LEFT JOIN student_achievements sa ON sa.achievement_id = a.id AND sa.user_id = ?
-       ORDER BY a.id ASC`
-    )
-    .all(req.user.id);
-
-  const todayCount = db
-    .prepare(
-      `SELECT COUNT(*) AS c FROM game_attempts
-       WHERE user_id = ? AND is_correct = 1 AND date(created_at) = date('now')`
-    )
-    .get(req.user.id).c;
+  const todaySql = db.isPostgres()
+    ? `SELECT COUNT(*) AS c FROM game_attempts WHERE user_id = ? AND is_correct = TRUE AND (created_at AT TIME ZONE 'UTC')::date = CURRENT_DATE`
+    : `SELECT COUNT(*) AS c FROM game_attempts WHERE user_id = ? AND is_correct = 1 AND date(created_at) = date('now')`;
+  const todayCount = Number((await db.get(todaySql, [req.user.id])).c || 0);
 
   res.json({
-    games: enriched,
-    achievements,
-    user_xp: req.user.xp_points,
+    games: enriched, achievements, user_xp: req.user.xp_points,
     daily_mission: {
       title: 'Daily Quantum Mission',
       description: 'Complete 2 interactive Quantum Arena challenges today.',
-      current: Math.min(2, todayCount),
-      target: 2,
-      completed: todayCount >= 2,
-      reward_xp: 50,
+      current: Math.min(2, todayCount), target: 2, completed: todayCount >= 2, reward_xp: 50,
     },
   });
 });
 
-router.post('/:gameKey/start', requireAuth, (req, res) => {
-  const db = getDb();
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+router.post('/:gameKey/start', requireAuth, async (req, res) => {
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game || !game.is_enabled) return res.status(404).json({ error: 'Game not found or disabled.' });
   const def = ARENA_GAMES[game.game_key];
   if (!def) return res.status(404).json({ error: 'Game configuration missing.' });
 
   const difficulty = ['easy', 'medium', 'hard'].includes(req.body?.difficulty) ? req.body.difficulty : game.difficulty;
-  const r = db
-    .prepare(
-      `INSERT INTO game_sessions (user_id, game_id, unit_id, difficulty, max_score, total_questions)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(req.user.id, game.id, game.unit_id, difficulty, def.challenges.length * 100, def.challenges.length);
+  const r = await db.run(
+    `INSERT INTO game_sessions (user_id, game_id, unit_id, difficulty, max_score, total_questions) VALUES (?, ?, ?, ?, ?, ?)`,
+    [req.user.id, game.id, game.unit_id, difficulty, def.challenges.length * 100, def.challenges.length]
+  );
 
   res.status(201).json({
-    session_id: r.lastInsertRowid,
-    difficulty,
+    session_id: r.lastInsertRowid, difficulty,
     game: { id: game.id, game_key: game.game_key, title: game.title, xp_reward: game.xp_reward },
     challenges: def.challenges,
   });
 });
 
-router.post('/:gameKey/validate', requireAuth, (req, res) => {
-  const db = getDb();
+router.post('/:gameKey/validate', requireAuth, async (req, res) => {
   const { session_id, challenge_id, payload, time_taken_seconds } = req.body || {};
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game) return res.status(404).json({ error: 'Game not found.' });
   const def = ARENA_GAMES[game.game_key];
   const challenge = def?.challenges.find((c) => c.id === challenge_id);
   if (!challenge) return res.status(404).json({ error: 'Challenge not found.' });
 
-  const session = db
-    .prepare(`SELECT * FROM game_sessions WHERE id = ? AND user_id = ? AND game_id = ?`)
-    .get(Number(session_id), req.user.id, game.id);
+  const session = await db.get(`SELECT * FROM game_sessions WHERE id = ? AND user_id = ? AND game_id = ?`, [Number(session_id), req.user.id, game.id]);
   if (!session) return res.status(404).json({ error: 'Game session not found.' });
 
   const result = validateChallengeAction(game.game_key, challenge, payload);
   if (!result.valid) return res.status(400).json({ error: result.error });
 
-  const prevAttempts = db
-    .prepare(`SELECT COUNT(*) AS c FROM game_attempts WHERE session_id = ? AND challenge_id = ?`)
-    .get(session.id, challenge_id).c;
+  const prevAttempts = Number((await db.get(`SELECT COUNT(*) AS c FROM game_attempts WHERE session_id = ? AND challenge_id = ?`, [session.id, challenge_id])).c || 0);
   const elapsed = Math.max(0, Math.min(3600, Math.round(Number(time_taken_seconds) || 0)));
 
-  db.prepare(
+  await db.run(
     `INSERT INTO game_attempts (session_id, user_id, game_id, challenge_id, submitted_answer, is_correct, points_awarded, time_taken_seconds, attempt_number, accuracy, payload_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    session.id,
-    req.user.id,
-    game.id,
-    challenge_id,
-    JSON.stringify(payload || {}),
-    result.passed ? 1 : 0,
-    result.score,
-    elapsed,
-    prevAttempts + 1,
-    result.accuracy,
-    JSON.stringify(payload || {})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [session.id, req.user.id, game.id, challenge_id, JSON.stringify(payload || {}), Boolean(result.passed), result.score, elapsed, prevAttempts + 1, result.accuracy, JSON.stringify(payload || {})]
   );
 
-  const passedIds = db
-    .prepare(`SELECT DISTINCT challenge_id FROM game_attempts WHERE session_id = ? AND is_correct = 1`)
-    .all(session.id)
-    .map((r) => r.challenge_id);
-
-  const totalScoreRow = db
-    .prepare(
-      `SELECT COALESCE(SUM(best_pt), 0) AS s FROM (
-         SELECT MAX(points_awarded) AS best_pt FROM game_attempts WHERE session_id = ? GROUP BY challenge_id
-       )`
-    )
-    .get(session.id);
+  const passedIds = (await db.all(`SELECT DISTINCT challenge_id FROM game_attempts WHERE session_id = ? AND is_correct = 1`, [session.id])).map((r) => r.challenge_id);
+  const totalScoreRow = await db.get(
+    `SELECT COALESCE(SUM(best_pt), 0) AS s FROM (
+       SELECT MAX(points_awarded) AS best_pt FROM game_attempts WHERE session_id = ? GROUP BY challenge_id
+     ) AS sub`,
+    [session.id]
+  );
+  const totalScore = Number(totalScoreRow?.s || 0);
 
   const sessionCompleted = passedIds.length >= def.challenges.length;
   let xpAwarded = 0;
   const achievements = [];
 
   if (result.passed) {
-    const alreadyPassed = db
-      .prepare(`SELECT 1 FROM game_attempts WHERE session_id = ? AND challenge_id = ? AND is_correct = 1 AND attempt_number < ?`)
-      .get(session.id, challenge_id, prevAttempts + 1);
+    const alreadyPassed = await db.get(`SELECT 1 FROM game_attempts WHERE session_id = ? AND challenge_id = ? AND is_correct = 1 AND attempt_number < ?`, [session.id, challenge_id, prevAttempts + 1]);
     if (!alreadyPassed) {
       const diffMult = session.difficulty === 'hard' ? 1.25 : session.difficulty === 'easy' ? 0.9 : 1.0;
       xpAwarded = Math.round((game.xp_reward / def.challenges.length) * diffMult);
-      db.prepare(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`).run(xpAwarded, req.user.id);
+      await db.run(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`, [xpAwarded, req.user.id]);
     }
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE game_sessions
      SET score = ?, correct_count = ?, xp_earned = xp_earned + ?,
          time_taken_seconds = time_taken_seconds + ?,
-         completed = ?, completed_at = CASE WHEN ? = 1 AND completed_at IS NULL THEN datetime('now') ELSE completed_at END
-     WHERE id = ?`
-  ).run(totalScoreRow.s, passedIds.length, xpAwarded, elapsed, sessionCompleted ? 1 : 0, sessionCompleted ? 1 : 0, session.id);
+         completed = ?, completed_at = CASE WHEN ? AND completed_at IS NULL THEN datetime('now') ELSE completed_at END
+     WHERE id = ?`,
+    [totalScore, passedIds.length, xpAwarded, elapsed, sessionCompleted, sessionCompleted, session.id]
+  );
 
   if (sessionCompleted) {
-    logActivity(
-      req.user.id,
-      'game_completed',
-      `Completed ${game.title} (${passedIds.length}/${def.challenges.length} stages, ${totalScoreRow.s} pts)`,
-      game.unit_id
-    );
-    const a1 = tryAwardAchievement(req.user.id, 'FIRST_GAME');
-    const a2 = checkXpMilestone(req.user.id);
+    logActivity(req.user.id, 'game_completed', `Completed ${game.title} (${passedIds.length}/${def.challenges.length} stages, ${totalScore} pts)`, game.unit_id);
+    const a1 = await tryAwardAchievement(req.user.id, 'FIRST_GAME');
+    const a2 = await checkXpMilestone(req.user.id);
     if (a1) achievements.push(a1);
     if (a2) achievements.push(a2);
   }
 
   res.json({
-    ...result,
-    xp_earned: xpAwarded,
-    session_score: totalScoreRow.s,
-    passed_count: passedIds.length,
-    total_challenges: def.challenges.length,
-    session_completed: sessionCompleted,
-    passed_challenge_ids: passedIds,
+    ...result, xp_earned: xpAwarded, session_score: totalScore,
+    passed_count: passedIds.length, total_challenges: def.challenges.length,
+    session_completed: sessionCompleted, passed_challenge_ids: passedIds,
     achievements_earned: achievements,
   });
 });
 
-router.get('/history', requireAuth, (req, res) => {
-  const db = getDb();
-  const history = db
-    .prepare(
-      `SELECT gs.*, g.title AS game_title, g.game_key, u.unit_number
-       FROM game_sessions gs
-       JOIN games g ON g.id = gs.game_id
-       JOIN units u ON u.id = g.unit_id
-       WHERE gs.user_id = ?
-       ORDER BY gs.id DESC LIMIT 30`
-    )
-    .all(req.user.id);
+router.get('/history', requireAuth, async (req, res) => {
+  const history = await db.all(
+    `SELECT gs.*, g.title AS game_title, g.game_key, u.unit_number
+     FROM game_sessions gs JOIN games g ON g.id = gs.game_id JOIN units u ON u.id = g.unit_id
+     WHERE gs.user_id = ? ORDER BY gs.id DESC LIMIT 30`,
+    [req.user.id]
+  );
   res.json({ history });
 });
 
-router.get('/leaderboard', requireAuth, (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
+router.get('/leaderboard', requireAuth, async (_req, res) => {
+  const rows = (
+    await db.all(
       `SELECT u.id, u.full_name, u.register_number, u.xp_points,
               (SELECT COUNT(*) FROM game_sessions gs WHERE gs.user_id = u.id AND gs.completed = 1) AS games_completed,
               (SELECT COUNT(*) FROM student_achievements sa WHERE sa.user_id = u.id) AS badge_count
@@ -582,348 +506,216 @@ router.get('/leaderboard', requireAuth, (_req, res) => {
        WHERE r.name = 'student' AND u.is_active = 1
        ORDER BY u.xp_points DESC, games_completed DESC LIMIT 20`
     )
-    .all()
-    .map(({ register_number, ...rest }) => ({
-      ...rest,
-      masked_id: maskStudentId(register_number),
-    }));
+  ).map(({ register_number, ...rest }) => ({ ...rest, masked_id: maskStudentId(register_number) }));
   res.json({ leaderboard: rows });
 });
 
-router.get('/analytics', requireAuth, requireRole('faculty', 'admin'), (_req, res) => {
-  const db = getDb();
-  const perGame = db
-    .prepare(
-      `SELECT g.id, g.game_key, g.title, g.difficulty, g.is_enabled, u.unit_number,
-              COUNT(gs.id) AS total_sessions,
-              COALESCE(SUM(CASE WHEN gs.completed = 1 THEN 1 ELSE 0 END), 0) AS completed_sessions,
-              ROUND(AVG(gs.score), 1) AS avg_score,
-              ROUND(AVG(gs.time_taken_seconds), 1) AS avg_time_sec
-       FROM games g
-       JOIN units u ON u.id = g.unit_id
-       LEFT JOIN game_sessions gs ON gs.game_id = g.id
-       GROUP BY g.id ORDER BY g.id`
-    )
-    .all();
-
-  const hardLevels = db
-    .prepare(
-      `SELECT g.title AS game_title, ga.challenge_id,
-              COUNT(*) AS attempts,
-              ROUND(AVG(CASE WHEN ga.is_correct = 1 THEN 100.0 ELSE 0.0 END), 1) AS pass_rate
-       FROM game_attempts ga JOIN games g ON g.id = ga.game_id
-       GROUP BY ga.game_id, ga.challenge_id
-       ORDER BY pass_rate ASC LIMIT 10`
-    )
-    .all();
-
-  const recentAttempts = db
-    .prepare(
-      `SELECT ga.id, ga.challenge_id, ga.is_correct, ga.points_awarded, ga.accuracy, ga.time_taken_seconds, ga.created_at,
-              us.full_name AS student_name, g.title AS game_title, u.unit_number
-       FROM game_attempts ga
-       JOIN users us ON us.id = ga.user_id
-       JOIN games g ON g.id = ga.game_id
-       JOIN units u ON u.id = g.unit_id
-       ORDER BY ga.id DESC LIMIT 30`
-    )
-    .all();
-
+router.get('/analytics', requireAuth, requireRole('faculty', 'admin'), async (_req, res) => {
+  const perGame = await db.all(
+    `SELECT g.id, g.game_key, g.title, g.difficulty, g.is_enabled, u.unit_number,
+            COUNT(gs.id) AS total_sessions,
+            COALESCE(SUM(CASE WHEN gs.completed = 1 THEN 1 ELSE 0 END), 0) AS completed_sessions,
+            ROUND(AVG(gs.score), 1) AS avg_score,
+            ROUND(AVG(gs.time_taken_seconds), 1) AS avg_time_sec
+     FROM games g JOIN units u ON u.id = g.unit_id LEFT JOIN game_sessions gs ON gs.game_id = g.id
+     GROUP BY g.id, g.game_key, g.title, g.difficulty, g.is_enabled, u.unit_number ORDER BY g.id`
+  );
+  const hardLevels = await db.all(
+    `SELECT g.title AS game_title, ga.challenge_id, COUNT(*) AS attempts,
+            ROUND(AVG(CASE WHEN ga.is_correct = 1 THEN 100.0 ELSE 0.0 END), 1) AS pass_rate
+     FROM game_attempts ga JOIN games g ON g.id = ga.game_id
+     GROUP BY ga.game_id, ga.challenge_id, g.title ORDER BY pass_rate ASC LIMIT 10`
+  );
+  const recentAttempts = await db.all(
+    `SELECT ga.id, ga.challenge_id, ga.is_correct, ga.points_awarded, ga.accuracy, ga.time_taken_seconds, ga.created_at,
+            us.full_name AS student_name, g.title AS game_title, u.unit_number
+     FROM game_attempts ga JOIN users us ON us.id = ga.user_id JOIN games g ON g.id = ga.game_id JOIN units u ON u.id = g.unit_id
+     ORDER BY ga.id DESC LIMIT 30`
+  );
   res.json({ per_game: perGame, difficult_levels: hardLevels, recent_attempts: recentAttempts });
 });
 
-router.patch('/:id', requireAuth, requireRole('faculty', 'admin'), (req, res) => {
+router.patch('/:id', requireAuth, requireRole('faculty', 'admin'), async (req, res) => {
   const gameId = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare(`SELECT * FROM games WHERE id = ?`).get(gameId);
+  const existing = await db.get(`SELECT * FROM games WHERE id = ?`, [gameId]);
   if (!existing) return res.status(404).json({ error: 'Game not found.' });
 
-  const isEnabled = req.body.is_enabled !== undefined ? (req.body.is_enabled ? 1 : 0) : existing.is_enabled;
+  const isEnabled = req.body.is_enabled !== undefined ? Boolean(req.body.is_enabled) : Boolean(existing.is_enabled);
   const difficulty = ['easy', 'medium', 'hard'].includes(req.body.difficulty) ? req.body.difficulty : existing.difficulty;
-  db.prepare(`UPDATE games SET is_enabled = ?, difficulty = ? WHERE id = ?`).run(isEnabled, difficulty, gameId);
-  logAudit(req.user.id, 'UPDATE_GAME', 'game', gameId, { is_enabled: Boolean(isEnabled), difficulty }, req);
-  res.json({ ok: true, is_enabled: Boolean(isEnabled), difficulty });
+  await db.run(`UPDATE games SET is_enabled = ?, difficulty = ? WHERE id = ?`, [isEnabled, difficulty, gameId]);
+  logAudit(req.user.id, 'UPDATE_GAME', 'game', gameId, { is_enabled: isEnabled, difficulty }, req);
+  res.json({ ok: true, is_enabled: isEnabled, difficulty });
 });
 
-// =============================================================================
-// DYNAMIC 300+ CHALLENGE BANK: NON-REPEATING CYCLE RANDOMIZATION API
-// =============================================================================
-
-// Live template count & uniqueness report across all 6 games
-router.get('/templates/report', requireAuth, (_req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT g.id AS game_id, g.game_key, g.title,
-              COUNT(t.id) AS total_templates,
-              COUNT(DISTINCT t.template_code) AS unique_codes,
-              COUNT(DISTINCT t.title) AS unique_titles,
-              COUNT(DISTINCT t.category) AS unique_categories,
-              SUM(CASE WHEN t.difficulty = 'easy' THEN 1 ELSE 0 END) AS easy_count,
-              SUM(CASE WHEN t.difficulty = 'medium' THEN 1 ELSE 0 END) AS medium_count,
-              SUM(CASE WHEN t.difficulty = 'hard' THEN 1 ELSE 0 END) AS hard_count
-       FROM games g
-       LEFT JOIN game_challenge_templates t ON t.game_id = g.id AND t.is_active = 1
-       GROUP BY g.id ORDER BY g.id`
-    )
-    .all();
-  const grandTotal = rows.reduce((s, r) => s + r.total_templates, 0);
-  res.json({ grand_total: grandTotal, games: rows });
+router.get('/templates/report', requireAuth, async (_req, res) => {
+  const rows = await db.all(
+    `SELECT g.id AS game_id, g.game_key, g.title,
+            COUNT(t.id) AS total_templates,
+            COUNT(DISTINCT t.template_code) AS unique_codes,
+            COUNT(DISTINCT t.title) AS unique_titles,
+            COUNT(DISTINCT t.category) AS unique_categories,
+            SUM(CASE WHEN t.difficulty = 'easy' THEN 1 ELSE 0 END) AS easy_count,
+            SUM(CASE WHEN t.difficulty = 'medium' THEN 1 ELSE 0 END) AS medium_count,
+            SUM(CASE WHEN t.difficulty = 'hard' THEN 1 ELSE 0 END) AS hard_count
+     FROM games g LEFT JOIN game_challenge_templates t ON t.game_id = g.id AND t.is_active = 1
+     GROUP BY g.id, g.game_key, g.title ORDER BY g.id`
+  );
+  res.json({ grand_total: rows.reduce((s, r) => s + Number(r.total_templates || 0), 0), games: rows });
 });
 
-// Get active dynamic challenge session (preserves exact challenge across page refresh!)
-router.get('/:gameKey/active', requireAuth, (req, res) => {
-  const db = getDb();
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+router.get('/:gameKey/active', requireAuth, async (req, res) => {
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game || !game.is_enabled) return res.status(404).json({ error: 'Game not found or disabled.' });
 
-  const active = db
-    .prepare(
-      `SELECT s.*, t.template_code, t.title, t.category, t.interaction_type, t.learning_objective
-       FROM game_challenge_sessions s
-       JOIN game_challenge_templates t ON t.id = s.template_id
-       WHERE s.user_id = ? AND s.game_id = ? AND s.status = 'active'
-       ORDER BY s.id DESC LIMIT 1`
-    )
-    .get(req.user.id, game.id);
-
+  const active = await db.get(
+    `SELECT s.*, t.template_code, t.title, t.category, t.interaction_type, t.learning_objective
+     FROM game_challenge_sessions s JOIN game_challenge_templates t ON t.id = s.template_id
+     WHERE s.user_id = ? AND s.game_id = ? AND s.status = 'active'
+     ORDER BY s.id DESC LIMIT 1`,
+    [req.user.id, game.id]
+  );
   if (!active) return res.json({ active: null });
 
-  const totalTemplates = db
-    .prepare(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`)
-    .get(game.id).c;
-  const playedInCycle = db
-    .prepare(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`)
-    .get(req.user.id, game.id, active.cycle_number).c;
+  const totalTemplates = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [game.id])).c || 0);
+  const playedInCycle = Number((await db.get(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`, [req.user.id, game.id, active.cycle_number])).c || 0);
 
   res.json({
     active: {
-      challenge_session_id: active.id,
-      template_id: active.template_id,
-      template_code: active.template_code,
-      cycle_number: active.cycle_number,
-      random_seed: active.random_seed,
-      difficulty: active.difficulty,
-      status: active.status,
-      config: JSON.parse(active.generated_config_json),
-      played_in_cycle: playedInCycle,
-      total_templates: totalTemplates,
+      challenge_session_id: active.id, template_id: active.template_id,
+      template_code: active.template_code, cycle_number: active.cycle_number,
+      random_seed: active.random_seed, difficulty: active.difficulty, status: active.status,
+      config: safeJsonParse(active.generated_config_json, {}),
+      played_in_cycle: playedInCycle, total_templates: totalTemplates,
     },
   });
 });
 
-// Draw a fresh randomized, non-repeating challenge (auto-advances cycle when pool exhausted!)
-router.post('/:gameKey/new-challenge', requireAuth, (req, res) => {
-  const db = getDb();
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+router.post('/:gameKey/new-challenge', requireAuth, async (req, res) => {
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game || !game.is_enabled) return res.status(404).json({ error: 'Game not found or disabled.' });
 
   const diffFilter = ['easy', 'medium', 'hard'].includes(req.body?.difficulty) ? req.body.difficulty : null;
-  const forceNew = Boolean(req.body?.force_new);
-
-  if (forceNew) {
-    db.prepare(`UPDATE game_challenge_sessions SET status = 'abandoned' WHERE user_id = ? AND game_id = ? AND status = 'active'`).run(
-      req.user.id,
-      game.id
-    );
+  if (req.body?.force_new) {
+    await db.run(`UPDATE game_challenge_sessions SET status = 'abandoned' WHERE user_id = ? AND game_id = ? AND status = 'active'`, [req.user.id, game.id]);
   }
 
-  // Load eligible templates (optionally filtered by difficulty)
   const pool = diffFilter
-    ? db.prepare(`SELECT * FROM game_challenge_templates WHERE game_id = ? AND is_active = 1 AND difficulty = ?`).all(game.id, diffFilter)
-    : db.prepare(`SELECT * FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`).all(game.id);
-
+    ? await db.all(`SELECT * FROM game_challenge_templates WHERE game_id = ? AND is_active = 1 AND difficulty = ?`, [game.id, diffFilter])
+    : await db.all(`SELECT * FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [game.id]);
   if (!pool.length) return res.status(404).json({ error: 'No active challenge templates found.' });
 
-  // Determine current cycle for (user, game)
-  let currentCycle = db
-    .prepare(`SELECT COALESCE(MAX(cycle_number), 1) AS cyc FROM game_challenge_history WHERE user_id = ? AND game_id = ?`)
-    .get(req.user.id, game.id).cyc || 1;
-
+  let currentCycle = Number((await db.get(`SELECT COALESCE(MAX(cycle_number), 1) AS cyc FROM game_challenge_history WHERE user_id = ? AND game_id = ?`, [req.user.id, game.id]))?.cyc || 1);
   const playedSet = new Set(
-    db
-      .prepare(`SELECT DISTINCT template_id FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`)
-      .all(req.user.id, game.id, currentCycle)
-      .map((r) => r.template_id)
+    (await db.all(`SELECT DISTINCT template_id FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`, [req.user.id, game.id, currentCycle])).map((r) => r.template_id)
   );
 
-  // Filter out templates already played in the current cycle
   let available = pool.filter((t) => !playedSet.has(t.id));
-
-  // If all templates in this difficulty/full pool were exhausted -> start a new shuffled cycle!
   if (available.length === 0) {
-    const allCount = db.prepare(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`).get(game.id).c;
-    if (playedSet.size >= allCount || !diffFilter) {
-      currentCycle += 1;
-      available = [...pool];
-    } else {
-      // Only this difficulty subset was exhausted; allow fresh-seed repeat from that difficulty
-      available = [...pool];
-    }
+    const allCount = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [game.id])).c || 0);
+    if (playedSet.size >= allCount || !diffFilter) currentCycle += 1;
+    available = [...pool];
   }
 
-  // Also avoid immediately repeating the very last template if multiple remain
-  const lastRow = db
-    .prepare(`SELECT template_id FROM game_challenge_sessions WHERE user_id = ? AND game_id = ? ORDER BY id DESC LIMIT 1`)
-    .get(req.user.id, game.id);
-  if (lastRow && available.length > 1) {
-    available = available.filter((t) => t.id !== lastRow.template_id);
-  }
+  const lastRow = await db.get(`SELECT template_id FROM game_challenge_sessions WHERE user_id = ? AND game_id = ? ORDER BY id DESC LIMIT 1`, [req.user.id, game.id]);
+  if (lastRow && available.length > 1) available = available.filter((t) => t.id !== lastRow.template_id);
 
   const chosen = available[Math.floor(Math.random() * available.length)];
   const randomSeed = `${chosen.template_code}-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
   const config = generateChallengeConfig(chosen, randomSeed);
 
-  const r = db
-    .prepare(
-      `INSERT INTO game_challenge_sessions (user_id, game_id, template_id, cycle_number, random_seed, generated_config_json, difficulty, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`
-    )
-    .run(req.user.id, game.id, chosen.id, currentCycle, randomSeed, JSON.stringify(config), chosen.difficulty);
+  const r = await db.run(
+    `INSERT INTO game_challenge_sessions (user_id, game_id, template_id, cycle_number, random_seed, generated_config_json, difficulty, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`,
+    [req.user.id, game.id, chosen.id, currentCycle, randomSeed, JSON.stringify(config), chosen.difficulty]
+  );
 
-  const totalTemplates = db
-    .prepare(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`)
-    .get(game.id).c;
-  const playedInCycle = db
-    .prepare(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`)
-    .get(req.user.id, game.id, currentCycle).c;
+  const totalTemplates = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [game.id])).c || 0);
+  const playedInCycle = Number((await db.get(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`, [req.user.id, game.id, currentCycle])).c || 0);
 
   res.status(201).json({
-    challenge_session_id: r.lastInsertRowid,
-    template_id: chosen.id,
-    template_code: chosen.template_code,
-    cycle_number: currentCycle,
-    random_seed: randomSeed,
-    difficulty: chosen.difficulty,
-    status: 'active',
-    config,
-    played_in_cycle: playedInCycle,
-    total_templates: totalTemplates,
+    challenge_session_id: r.lastInsertRowid, template_id: chosen.id, template_code: chosen.template_code,
+    cycle_number: currentCycle, random_seed: randomSeed, difficulty: chosen.difficulty, status: 'active',
+    config, played_in_cycle: playedInCycle, total_templates: totalTemplates,
   });
 });
 
-// Validate dynamic challenge attempt & persist history + XP
-router.post('/:gameKey/submit-challenge', requireAuth, (req, res) => {
-  const db = getDb();
+router.post('/:gameKey/submit-challenge', requireAuth, async (req, res) => {
   const { challenge_session_id, payload, time_taken_seconds } = req.body || {};
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game) return res.status(404).json({ error: 'Game not found.' });
 
-  const sess = db
-    .prepare(`SELECT * FROM game_challenge_sessions WHERE id = ? AND user_id = ? AND game_id = ?`)
-    .get(Number(challenge_session_id), req.user.id, game.id);
+  const sess = await db.get(`SELECT * FROM game_challenge_sessions WHERE id = ? AND user_id = ? AND game_id = ?`, [Number(challenge_session_id), req.user.id, game.id]);
   if (!sess) return res.status(404).json({ error: 'Challenge session not found.' });
 
-  const config = JSON.parse(sess.generated_config_json);
+  const config = safeJsonParse(sess.generated_config_json, {});
   const result = validateDynamicChallenge(config, payload);
   if (!result.valid) return res.status(400).json({ error: result.error });
 
   const elapsed = Math.max(0, Math.min(3600, Math.round(Number(time_taken_seconds) || 0)));
-
-  db.prepare(
+  await db.run(
     `INSERT INTO game_challenge_attempts (challenge_session_id, user_id, game_id, template_id, payload_json, is_correct, score, accuracy, time_taken_seconds, feedback)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(sess.id, req.user.id, game.id, sess.template_id, JSON.stringify(payload || {}), result.passed ? 1 : 0, result.score, result.accuracy, elapsed, result.feedback);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sess.id, req.user.id, game.id, sess.template_id, JSON.stringify(payload || {}), Boolean(result.passed), result.score, result.accuracy, elapsed, result.feedback]
+  );
 
   let xpEarned = 0;
   const achievements = [];
-
   if (result.passed && sess.status !== 'completed') {
-    const diffMult = sess.difficulty === 'hard' ? 30 : sess.difficulty === 'medium' ? 20 : 12;
-    xpEarned = diffMult;
-    db.prepare(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`).run(xpEarned, req.user.id);
-
-    db.prepare(
-      `UPDATE game_challenge_sessions
-       SET status = 'completed', score = ?, accuracy = ?, attempts_count = attempts_count + 1,
-           time_taken_seconds = time_taken_seconds + ?, completed_at = datetime('now')
-       WHERE id = ?`
-    ).run(result.score, result.accuracy, elapsed, sess.id);
-
-    db.prepare(
-      `INSERT INTO game_challenge_history (user_id, game_id, template_id, cycle_number, random_seed, score, accuracy)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(req.user.id, game.id, sess.template_id, sess.cycle_number, sess.random_seed, result.score, result.accuracy);
-
-    logActivity(
-      req.user.id,
-      'dynamic_challenge_completed',
-      `Cleared ${config.template_code} (${config.title}) in ${game.title} (+${xpEarned} XP)`,
-      game.unit_id
+    xpEarned = sess.difficulty === 'hard' ? 30 : sess.difficulty === 'medium' ? 20 : 12;
+    await db.run(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`, [xpEarned, req.user.id]);
+    await db.run(
+      `UPDATE game_challenge_sessions SET status = 'completed', score = ?, accuracy = ?, attempts_count = attempts_count + 1, time_taken_seconds = time_taken_seconds + ?, completed_at = datetime('now') WHERE id = ?`,
+      [result.score, result.accuracy, elapsed, sess.id]
     );
-    const a1 = tryAwardAchievement(req.user.id, 'FIRST_GAME');
-    const a2 = checkXpMilestone(req.user.id);
+    await db.run(
+      `INSERT INTO game_challenge_history (user_id, game_id, template_id, cycle_number, random_seed, score, accuracy) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [req.user.id, game.id, sess.template_id, sess.cycle_number, sess.random_seed, result.score, result.accuracy]
+    );
+    logActivity(req.user.id, 'dynamic_challenge_completed', `Cleared ${config.template_code} (${config.title}) in ${game.title} (+${xpEarned} XP)`, game.unit_id);
+    const a1 = await tryAwardAchievement(req.user.id, 'FIRST_GAME');
+    const a2 = await checkXpMilestone(req.user.id);
     if (a1) achievements.push(a1);
     if (a2) achievements.push(a2);
   } else {
-    db.prepare(
-      `UPDATE game_challenge_sessions SET attempts_count = attempts_count + 1, time_taken_seconds = time_taken_seconds + ? WHERE id = ?`
-    ).run(elapsed, sess.id);
+    await db.run(`UPDATE game_challenge_sessions SET attempts_count = attempts_count + 1, time_taken_seconds = time_taken_seconds + ? WHERE id = ?`, [elapsed, sess.id]);
   }
 
-  const totalTemplates = db
-    .prepare(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`)
-    .get(game.id).c;
-  const playedInCycle = db
-    .prepare(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`)
-    .get(req.user.id, game.id, sess.cycle_number).c;
+  const totalTemplates = Number((await db.get(`SELECT COUNT(*) AS c FROM game_challenge_templates WHERE game_id = ? AND is_active = 1`, [game.id])).c || 0);
+  const playedInCycle = Number((await db.get(`SELECT COUNT(DISTINCT template_id) AS c FROM game_challenge_history WHERE user_id = ? AND game_id = ? AND cycle_number = ?`, [req.user.id, game.id, sess.cycle_number])).c || 0);
 
-  res.json({
-    ...result,
-    xp_earned: xpEarned,
-    played_in_cycle: playedInCycle,
-    total_templates: totalTemplates,
-    cycle_number: sess.cycle_number,
-    achievements_earned: achievements,
-  });
+  res.json({ ...result, xp_earned: xpEarned, played_in_cycle: playedInCycle, total_templates: totalTemplates, cycle_number: sess.cycle_number, achievements_earned: achievements });
 });
 
-// =============================================================================
-// SEQUENTIAL, PERSISTENT, NON-RANDOM GAME PROGRESSION (EXACT RESUME!)
-// NOTE: Quantum Games DO NOT contribute to overall course completion %.
-// =============================================================================
-router.get('/sequential', requireAuth, (req, res) => {
-  const db = getDb();
+// SEQUENTIAL, PERSISTENT, NON-RANDOM GAME PROGRESSION (EXCLUDED FROM OVERALL %)
+router.get('/sequential', requireAuth, async (req, res) => {
   const isStaff = ['faculty', 'admin'].includes(req.user.role);
-  const games = db
-    .prepare(
-      `SELECT g.*, u.unit_number, u.title AS unit_title
-       FROM games g JOIN units u ON u.id = g.unit_id
-       ${isStaff ? '' : 'WHERE g.is_enabled = 1'}
-       ORDER BY g.id ASC`
-    )
-    .all();
+  const games = await db.all(
+    `SELECT g.*, u.unit_number, u.title AS unit_title
+     FROM games g JOIN units u ON u.id = g.unit_id
+     ${isStaff ? '' : 'WHERE g.is_enabled = 1'}
+     ORDER BY g.id ASC`
+  );
 
-  const out = games.map((g) => {
+  const out = [];
+  for (const g of games) {
     const levels = SEQUENTIAL_LEVELS[g.game_key] || [];
-    const st = db
-      .prepare(`SELECT * FROM game_progress_state WHERE user_id = ? AND game_id = ?`)
-      .get(req.user.id, g.id);
-    const completedLevels = st ? JSON.parse(st.completed_levels_json || '[]') : [];
+    const st = await db.get(`SELECT * FROM game_progress_state WHERE user_id = ? AND game_id = ?`, [req.user.id, g.id]);
+    const completedLevels = st ? safeJsonParse(st.completed_levels_json, []) : [];
     const currentLevel = st ? st.current_level : 1;
-    const totalScore = st ? st.total_score : 0;
-    const attemptsCount = st ? st.attempts_count : 0;
-    const isCompleted = completedLevels.length >= levels.length && levels.length > 0;
-    return {
-      ...g,
-      is_enabled: Boolean(g.is_enabled),
-      total_levels: levels.length,
-      levels,
+    out.push({
+      ...g, is_enabled: Boolean(g.is_enabled), total_levels: levels.length, levels,
       current_level: Math.min(currentLevel, Math.max(1, levels.length)),
       completed_levels: completedLevels,
-      total_score: totalScore,
-      attempts_count: attemptsCount,
+      total_score: st ? Number(st.total_score || 0) : 0,
+      attempts_count: st ? Number(st.attempts_count || 0) : 0,
       has_started: Boolean(st),
-      is_completed: isCompleted,
-    };
-  });
-
+      is_completed: completedLevels.length >= levels.length && levels.length > 0,
+    });
+  }
   res.json({ games: out });
 });
 
-router.post('/:gameKey/submit-level', requireAuth, (req, res) => {
-  const db = getDb();
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+router.post('/:gameKey/submit-level', requireAuth, async (req, res) => {
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game || !game.is_enabled) return res.status(404).json({ error: 'Game not found or disabled.' });
 
   const levels = SEQUENTIAL_LEVELS[game.game_key] || [];
@@ -931,12 +723,8 @@ router.post('/:gameKey/submit-level', requireAuth, (req, res) => {
   const lvl = levels.find((l) => l.level === levelNum);
   if (!lvl) return res.status(404).json({ error: 'Game level not found.' });
 
-  let st = db
-    .prepare(`SELECT * FROM game_progress_state WHERE user_id = ? AND game_id = ?`)
-    .get(req.user.id, game.id);
-  const completed = st ? JSON.parse(st.completed_levels_json || '[]') : [];
-
-  // Enforce sequential unlock: cannot skip ahead to locked levels!
+  const st = await db.get(`SELECT * FROM game_progress_state WHERE user_id = ? AND game_id = ?`, [req.user.id, game.id]);
+  const completed = st ? safeJsonParse(st.completed_levels_json, []) : [];
   const unlockedMax = Math.max(1, st ? st.current_level : 1, completed.length + 1);
   if (levelNum > unlockedMax) {
     return res.status(403).json({ error: `Level ${levelNum} is locked. Complete Level ${unlockedMax} first.` });
@@ -946,7 +734,7 @@ router.post('/:gameKey/submit-level', requireAuth, (req, res) => {
   if (!result.valid) return res.status(400).json({ error: result.error });
 
   const alreadyDone = completed.includes(levelNum);
-  let nextCompleted = [...completed];
+  const nextCompleted = [...completed];
   let addedScore = 0;
   let xpAwarded = 0;
 
@@ -955,15 +743,15 @@ router.post('/:gameKey/submit-level', requireAuth, (req, res) => {
     nextCompleted.sort((a, b) => a - b);
     addedScore = result.score || 100;
     xpAwarded = lvl.difficulty === 'hard' ? 30 : lvl.difficulty === 'medium' ? 20 : 15;
-    db.prepare(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`).run(xpAwarded, req.user.id);
+    await db.run(`UPDATE users SET xp_points = xp_points + ? WHERE id = ?`, [xpAwarded, req.user.id]);
     logActivity(req.user.id, 'game_level_completed', `Cleared ${game.title} Level ${levelNum}: ${lvl.title}`, game.unit_id);
   }
 
   const nextLevel = Math.min(levels.length, nextCompleted.length + 1);
-  const newTotalScore = (st ? st.total_score : 0) + addedScore;
-  const newAttempts = (st ? st.attempts_count : 0) + 1;
+  const newTotalScore = (st ? Number(st.total_score || 0) : 0) + addedScore;
+  const newAttempts = (st ? Number(st.attempts_count || 0) : 0) + 1;
 
-  db.prepare(
+  await db.run(
     `INSERT INTO game_progress_state (user_id, game_id, current_level, completed_levels_json, total_score, attempts_count, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(user_id, game_id) DO UPDATE SET
@@ -971,26 +759,22 @@ router.post('/:gameKey/submit-level', requireAuth, (req, res) => {
        completed_levels_json = excluded.completed_levels_json,
        total_score = excluded.total_score,
        attempts_count = excluded.attempts_count,
-       updated_at = datetime('now')`
-  ).run(req.user.id, game.id, nextLevel, JSON.stringify(nextCompleted), newTotalScore, newAttempts);
+       updated_at = datetime('now')`,
+    [req.user.id, game.id, nextLevel, JSON.stringify(nextCompleted), newTotalScore, newAttempts]
+  );
 
   res.json({
-    ...result,
-    level: levelNum,
-    already_completed: alreadyDone,
-    completed_levels: nextCompleted,
-    current_level: nextLevel,
-    total_score: newTotalScore,
-    xp_earned: xpAwarded,
+    ...result, level: levelNum, already_completed: alreadyDone,
+    completed_levels: nextCompleted, current_level: nextLevel,
+    total_score: newTotalScore, xp_earned: xpAwarded,
     game_completed: nextCompleted.length >= levels.length,
   });
 });
 
-router.post('/:gameKey/reset-level-state', requireAuth, (req, res) => {
-  const db = getDb();
-  const game = db.prepare(`SELECT * FROM games WHERE game_key = ?`).get(req.params.gameKey);
+router.post('/:gameKey/reset-level-state', requireAuth, async (req, res) => {
+  const game = await db.get(`SELECT * FROM games WHERE game_key = ?`, [req.params.gameKey]);
   if (!game) return res.status(404).json({ error: 'Game not found.' });
-  db.prepare(`DELETE FROM game_progress_state WHERE user_id = ? AND game_id = ?`).run(req.user.id, game.id);
+  await db.run(`DELETE FROM game_progress_state WHERE user_id = ? AND game_id = ?`, [req.user.id, game.id]);
   res.json({ ok: true, current_level: 1, completed_levels: [], total_score: 0 });
 });
 
