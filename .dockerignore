@@ -1,0 +1,40 @@
+# Exclude environment files, secrets, certificates, and credentials
+.env
+.env.*
+!.env.example
+*.jwt_secret
+*.pem
+*.key
+*.crt
+server/certs/
+
+# Exclude SQLite databases, backups, and local uploads
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+server/data/
+server/uploads/
+backups/
+
+# Exclude dependencies and build artifacts (reinstalled in Docker)
+node_modules/
+server/node_modules/
+client/
+runner/
+docs/
+supabase/
+
+# Exclude VCS, scripts, logs, and temp files
+.git/
+.gitignore
+server/scripts/
+*.log
+npm-debug.log*
+logs/
+tmp/
+temp/
+*.tmp
+.DS_Store
+Thumbs.db

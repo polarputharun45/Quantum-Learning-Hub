@@ -34,8 +34,8 @@ const router = express.Router();
 function setSessionCookie(res, token) {
   res.cookie('qlh_token', token, {
     httpOnly: true,
-    sameSite: 'lax',
-    secure: config.NODE_ENV === 'production',
+    sameSite: config.COOKIE_SAME_SITE,
+    secure: config.COOKIE_SECURE,
     path: '/',
     maxAge: config.JWT_EXPIRES_SEC * 1000,
   });
@@ -44,8 +44,8 @@ function setSessionCookie(res, token) {
 function clearSessionCookie(res) {
   res.clearCookie('qlh_token', {
     httpOnly: true,
-    sameSite: 'lax',
-    secure: config.NODE_ENV === 'production',
+    sameSite: config.COOKIE_SAME_SITE,
+    secure: config.COOKIE_SECURE,
     path: '/',
   });
 }

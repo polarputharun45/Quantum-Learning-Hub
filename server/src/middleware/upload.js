@@ -3,13 +3,14 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {
   UPLOAD_DIR,
+  STORAGE_DRIVER,
   MAX_FILE_SIZE_BYTES,
   MAX_FILES_PER_SUBMISSION,
   ALLOWED_MIME_TYPES,
   ALLOWED_EXTENSIONS,
 } = require('../config');
 
-const storage = multer.diskStorage({
+const diskStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase();
@@ -18,6 +19,8 @@ const storage = multer.diskStorage({
     cb(null, name);
   },
 });
+
+const storage = STORAGE_DRIVER === 'supabase' ? multer.memoryStorage() : diskStorage;
 
 function fileFilter(_req, file, cb) {
   const ext = path.extname(file.originalname || '').toLowerCase();

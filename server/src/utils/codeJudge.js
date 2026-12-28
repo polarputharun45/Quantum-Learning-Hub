@@ -8,7 +8,46 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PYTHON_BIN } = require('../config');
+const config = require('../config');
+const { PYTHON_BIN } = config;
+
+function assertLocalAllowed() {
+  if (config.CODE_EXECUTION_MODE === 'local') {
+    if (config.NODE_ENV === 'production' && !config.ALLOW_UNSAFE_LOCAL_CODE_EXEC) {
+      return 'Local in-process code execution is disabled in production for security. Configure an isolated remote runner service.';
+    }
+    return null;
+  }
+  return 'Code execution is currently disabled pending isolated runner service configuration.';
+}
+
+async function callRemoteRunner(endpoint, payload) {
+  if (!config.CODE_RUNNER_URL || !config.CODE_RUNNER_TOKEN) {
+    return { disabled: true, error: 'Isolated code runner service is not configured (CODE_RUNNER_URL / CODE_RUNNER_TOKEN).' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.CODE_RUNNER_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${config.CODE_RUNNER_URL}${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Runner-Token': config.CODE_RUNNER_TOKEN,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { disabled: true, error: data.error || `Isolated runner returned HTTP ${res.status}.` };
+    }
+    return { disabled: false, data };
+  } catch (err) {
+    return { disabled: true, error: err?.name === 'AbortError' ? 'Isolated runner request timed out.' : 'Isolated runner service is unavailable.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const FORBIDDEN_PY = [
   /\bimport\s+(os|subprocess|socket|urllib|http|requests|shutil|pathlib|ctypes|multiprocessing|threading|pickle|tempfile|glob)\b/,
@@ -99,6 +138,17 @@ async function runSingle(language, code, stdinData = '', timeoutMs = 4000) {
   if (secErr) {
     return { verdict: 'Compilation Error', stdout: '', stderr: secErr, durationMs: 0 };
   }
+  if (config.CODE_EXECUTION_MODE === 'remote') {
+    const remote = await callRemoteRunner('/execute/run', { language, code, stdinData, timeoutMs });
+    if (remote.disabled) {
+      return { disabled: true, verdict: 'Service Unavailable', stdout: '', stderr: remote.error, durationMs: 0 };
+    }
+    return remote.data;
+  }
+  const guardErr = assertLocalAllowed();
+  if (guardErr) {
+    return { disabled: true, verdict: 'Service Unavailable', stdout: '', stderr: guardErr, durationMs: 0 };
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlh-judge-'));
   try {
     if (language === 'python') {
@@ -136,6 +186,33 @@ async function judgeSubmission(language, code, testCases, timeoutMs = 4000) {
   const secErr = validateSource(language, code);
   if (secErr) {
     return { verdict: 'Compilation Error', passedCount: 0, totalCount: testCases.length, executionTimeMs: 0, errorMessage: secErr, results: [] };
+  }
+  if (config.CODE_EXECUTION_MODE === 'remote') {
+    const remote = await callRemoteRunner('/execute/judge', { language, code, testCases, timeoutMs });
+    if (remote.disabled) {
+      return {
+        disabled: true,
+        verdict: 'Service Unavailable',
+        passedCount: 0,
+        totalCount: testCases.length,
+        executionTimeMs: 0,
+        errorMessage: remote.error,
+        results: [],
+      };
+    }
+    return remote.data;
+  }
+  const guardErr = assertLocalAllowed();
+  if (guardErr) {
+    return {
+      disabled: true,
+      verdict: 'Service Unavailable',
+      passedCount: 0,
+      totalCount: testCases.length,
+      executionTimeMs: 0,
+      errorMessage: guardErr,
+      results: [],
+    };
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlh-judge-'));

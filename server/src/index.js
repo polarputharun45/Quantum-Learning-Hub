@@ -32,17 +32,18 @@ app.use(
     crossOriginEmbedderPolicy: false,
   })
 );
+const allowedOrigins = new Set(config.CLIENT_ORIGINS);
+if (config.NODE_ENV !== 'production') {
+  allowedOrigins.add('http://localhost:5173');
+  allowedOrigins.add('http://127.0.0.1:5173');
+  allowedOrigins.add('http://localhost:4000');
+  allowedOrigins.add('http://127.0.0.1:4000');
+}
+
 app.use(
   cors({
     origin: (origin, cb) => {
-      const allowed = new Set([
-        config.CLIENT_ORIGIN,
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:4000',
-        'http://127.0.0.1:4000',
-      ]);
-      if (!origin || allowed.has(origin)) return cb(null, true);
+      if (!origin || allowedOrigins.has(origin.replace(/\/+$/, ''))) return cb(null, true);
       return cb(null, false);
     },
     credentials: true,
@@ -82,6 +83,8 @@ app.get('/api/health', async (_req, res) => {
       service: 'Quantum Learning Hub (CSE218)',
       db_engine: isPostgres() ? 'postgres' : 'sqlite',
       db_ok: dbOk,
+      storage_driver: config.STORAGE_DRIVER,
+      code_execution_mode: config.CODE_EXECUTION_MODE,
       timestamp: new Date().toISOString(),
     });
   } catch {
@@ -132,18 +135,30 @@ async function bootstrap() {
     seed();
   }
 
-  const server = app.listen(config.PORT, () => {
-    console.log(`Quantum Learning Hub API running at http://localhost:${config.PORT} [${isPostgres() ? 'postgres' : 'sqlite'}]`);
+  const server = app.listen(config.PORT, '0.0.0.0', () => {
+    console.log(
+      `Quantum Learning Hub API listening on port ${config.PORT} [${isPostgres() ? 'postgres' : 'sqlite'} | storage=${config.STORAGE_DRIVER} | codeExec=${config.CODE_EXECUTION_MODE}]`
+    );
   });
 
-  const shutdown = async () => {
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}. Closing HTTP server and database pool...`);
+    const forceTimer = setTimeout(() => {
+      console.error('Forced exit after shutdown timeout.');
+      process.exit(1);
+    }, 10000);
+    forceTimer.unref();
     server.close(async () => {
       await closeDb().catch(() => {});
+      clearTimeout(forceTimer);
       process.exit(0);
     });
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 bootstrap().catch((err) => {

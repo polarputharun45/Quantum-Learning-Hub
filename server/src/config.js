@@ -28,17 +28,51 @@ function getJwtSecret() {
   return secret;
 }
 
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const RAW_CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
+const CLIENT_ORIGINS = RAW_CLIENT_ORIGIN.split(',')
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+const RAW_SAME_SITE = String(process.env.COOKIE_SAME_SITE || 'lax').trim().toLowerCase();
+const COOKIE_SAME_SITE = ['lax', 'strict', 'none'].includes(RAW_SAME_SITE) ? RAW_SAME_SITE : 'lax';
+const COOKIE_SECURE = NODE_ENV === 'production' || COOKIE_SAME_SITE === 'none';
+
+// Code execution safety: default to 'disabled' in production so untrusted student
+// Java/Python code NEVER executes directly inside the main backend container.
+const RAW_EXEC_MODE = String(
+  process.env.CODE_EXECUTION_MODE || (NODE_ENV === 'production' ? 'disabled' : 'local')
+).trim().toLowerCase();
+const CODE_EXECUTION_MODE = ['disabled', 'remote', 'local'].includes(RAW_EXEC_MODE)
+  ? RAW_EXEC_MODE
+  : 'disabled';
+
+const RAW_STORAGE_DRIVER = String(process.env.STORAGE_DRIVER || 'local').trim().toLowerCase();
+const STORAGE_DRIVER = RAW_STORAGE_DRIVER === 'supabase' ? 'supabase' : 'local';
+
 module.exports = {
   PORT: Number(process.env.PORT) || 4000,
-  NODE_ENV: process.env.NODE_ENV || 'development',
-  CLIENT_ORIGIN: process.env.CLIENT_ORIGIN || 'http://localhost:5173',
+  NODE_ENV,
+  CLIENT_ORIGIN: CLIENT_ORIGINS[0] || 'http://localhost:5173',
+  CLIENT_ORIGINS,
+  COOKIE_SAME_SITE,
+  COOKIE_SECURE,
   JWT_SECRET: getJwtSecret(),
   JWT_EXPIRES_SEC: 60 * 60 * 24 * 7, // 7 days
   DB_PATH: process.env.DB_PATH || path.join(DATA_DIR, 'quantum_hub.db'),
   AUTH_DB_PATH: process.env.AUTH_DB_PATH || path.join(DATA_DIR, 'auth_security.db'),
-  APP_URL: (process.env.APP_URL || process.env.CLIENT_ORIGIN || 'http://localhost:4000').replace(/\/+$/, ''),
+  APP_URL: (process.env.APP_URL || CLIENT_ORIGINS[0] || 'http://localhost:4000').replace(/\/+$/, ''),
   UPLOAD_DIR,
   CLIENT_DIST,
+  STORAGE_DRIVER,
+  SUPABASE_URL: (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, ''),
+  SUPABASE_SERVICE_ROLE_KEY: (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+  SUPABASE_STORAGE_BUCKET: (process.env.SUPABASE_STORAGE_BUCKET || 'submission-files').trim(),
+  CODE_EXECUTION_MODE,
+  ALLOW_UNSAFE_LOCAL_CODE_EXEC: String(process.env.ALLOW_UNSAFE_LOCAL_CODE_EXEC || '').toLowerCase() === 'true',
+  CODE_RUNNER_URL: (process.env.CODE_RUNNER_URL || '').trim().replace(/\/+$/, ''),
+  CODE_RUNNER_TOKEN: (process.env.CODE_RUNNER_TOKEN || '').trim(),
+  CODE_RUNNER_TIMEOUT_MS: Math.max(2000, Math.min(30000, Number(process.env.CODE_RUNNER_TIMEOUT_MS) || 15000)),
   SMTP_HOST: process.env.SMTP_HOST || '',
   SMTP_PORT: Number(process.env.SMTP_PORT) || 587,
   SMTP_SECURE: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',

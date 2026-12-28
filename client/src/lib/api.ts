@@ -1,4 +1,7 @@
-const API_BASE = '/api';
+// Defaults to same-origin '/api' (recommended with Vite dev proxy or Vercel /api rewrites
+// so HttpOnly session cookies stay first-party). Optionally set VITE_API_BASE_URL in Vercel.
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '/api';
+const API_BASE = RAW_API_BASE.replace(/\/+$/, '');
 
 // Authentication uses HttpOnly cookies strictly (never localStorage JWT tokens).
 export function clearLegacyStoredToken() {

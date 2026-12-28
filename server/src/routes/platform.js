@@ -288,7 +288,11 @@ router.post('/coding/:cCode/run', requireAuth, async (req, res) => {
   const language = String(req.body?.language || 'python').toLowerCase();
   const code = String(req.body?.code || '');
   const customInput = req.body?.custom_input !== undefined ? String(req.body.custom_input) : prob.sample_input + '\n';
-  res.json(await runSingle(language, code, customInput, prob.time_limit_ms || 3500));
+  const result = await runSingle(language, code, customInput, prob.time_limit_ms || 3500);
+  if (result.disabled) {
+    return res.status(503).json({ error: result.stderr || 'Code execution is disabled in this environment.' });
+  }
+  res.json(result);
 });
 
 router.post('/coding/:cCode/submit', requireAuth, async (req, res) => {
@@ -301,6 +305,9 @@ router.post('/coding/:cCode/submit', requireAuth, async (req, res) => {
   const alreadySolved = Boolean(await db.get(`SELECT 1 FROM coding_submissions WHERE user_id = ? AND problem_id = ? AND verdict = 'Accepted'`, [req.user.id, prob.id]));
 
   const judgeRes = await judgeSubmission(language, code, testCases, prob.time_limit_ms || 3500);
+  if (judgeRes.disabled) {
+    return res.status(503).json({ error: judgeRes.errorMessage || 'Code execution is disabled in this environment.' });
+  }
   await db.run(
     `INSERT INTO coding_submissions (user_id, problem_id, language, code, verdict, passed_count, total_count, execution_time_ms, error_message)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -347,7 +354,11 @@ router.get('/scipy-labs', requireAuth, async (req, res) => {
 });
 
 router.post('/scipy-labs/:labId/run', requireAuth, async (req, res) => {
-  res.json(await runSingle('python', String(req.body?.code || ''), '', 5000));
+  const result = await runSingle('python', String(req.body?.code || ''), '', 5000);
+  if (result.disabled) {
+    return res.status(503).json({ error: result.stderr || 'Code execution is disabled in this environment.' });
+  }
+  res.json(result);
 });
 
 router.post('/scipy-labs/:labId/submit', requireAuth, async (req, res) => {
@@ -359,6 +370,9 @@ router.post('/scipy-labs/:labId/submit', requireAuth, async (req, res) => {
   if (!code.trim()) return res.status(400).json({ error: 'Please write your Python solution before submitting.' });
 
   const runRes = await runSingle('python', code, '', 5000);
+  if (runRes.disabled) {
+    return res.status(503).json({ error: runRes.stderr || 'Code execution is disabled in this environment.' });
+  }
   const actual = (runRes.stdout || '').trim();
   const expected = String(lab.expected_output || '').trim();
   const passed = runRes.verdict === 'OK' && actual.includes(expected);

@@ -2,7 +2,46 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PYTHON_BIN, SANDBOX_TIMEOUT_MS, SANDBOX_MAX_OUTPUT } = require('../config');
+const config = require('../config');
+const { PYTHON_BIN, SANDBOX_TIMEOUT_MS, SANDBOX_MAX_OUTPUT } = config;
+
+function assertLocalAllowed() {
+  if (config.CODE_EXECUTION_MODE === 'local') {
+    if (config.NODE_ENV === 'production' && !config.ALLOW_UNSAFE_LOCAL_CODE_EXEC) {
+      return 'Local in-process code execution is disabled in production for security. Configure an isolated remote runner service.';
+    }
+    return null;
+  }
+  return 'Code execution is currently disabled pending isolated runner service configuration.';
+}
+
+async function callRemoteRunner(endpoint, payload) {
+  if (!config.CODE_RUNNER_URL || !config.CODE_RUNNER_TOKEN) {
+    return { disabled: true, error: 'Isolated code runner service is not configured (CODE_RUNNER_URL / CODE_RUNNER_TOKEN).' };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.CODE_RUNNER_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${config.CODE_RUNNER_URL}${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Runner-Token': config.CODE_RUNNER_TOKEN,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { disabled: true, error: data.error || `Isolated runner returned HTTP ${res.status}.` };
+    }
+    return { disabled: false, data };
+  } catch (err) {
+    return { disabled: true, error: err?.name === 'AbortError' ? 'Isolated runner request timed out.' : 'Isolated runner service is unavailable.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // Static blocklist defense-in-depth (in addition to timeout, empty env, isolated tmpdir)
 const FORBIDDEN_PATTERNS = [
@@ -108,6 +147,17 @@ function cleanup(dir) {
 async function runPythonCode(code) {
   const err = validatePythonCode(code);
   if (err) return { ok: false, stdout: '', stderr: err, exitCode: 1, durationMs: 0, timedOut: false };
+  if (config.CODE_EXECUTION_MODE === 'remote') {
+    const remote = await callRemoteRunner('/execute/python', { code, timeoutMs: SANDBOX_TIMEOUT_MS });
+    if (remote.disabled) {
+      return { ok: false, disabled: true, stdout: '', stderr: remote.error, exitCode: -1, durationMs: 0, timedOut: false };
+    }
+    return remote.data;
+  }
+  const guardErr = assertLocalAllowed();
+  if (guardErr) {
+    return { ok: false, disabled: true, stdout: '', stderr: guardErr, exitCode: -1, durationMs: 0, timedOut: false };
+  }
   return runPythonScript(code);
 }
 
@@ -126,6 +176,17 @@ async function evaluatePythonTestCases(code, testCases) {
         error: err,
       })),
     };
+  }
+  if (config.CODE_EXECUTION_MODE === 'remote') {
+    const remote = await callRemoteRunner('/execute/python-tests', { code, testCases, timeoutMs: SANDBOX_TIMEOUT_MS });
+    if (remote.disabled) {
+      return { disabled: true, error: remote.error, passedCount: 0, totalCount: testCases.length, scoreRatio: 0, results: [] };
+    }
+    return remote.data;
+  }
+  const guardErr = assertLocalAllowed();
+  if (guardErr) {
+    return { disabled: true, error: guardErr, passedCount: 0, totalCount: testCases.length, scoreRatio: 0, results: [] };
   }
 
   const results = [];

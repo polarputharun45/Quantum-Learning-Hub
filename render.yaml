@@ -1,0 +1,66 @@
+# Render Blueprint — Quantum Learning Hub (CSE218) Backend API
+# All secret values MUST be set in the Render Dashboard (sync: false).
+# Never commit real passwords, JWT secrets, API keys, or SMTP credentials.
+services:
+  - type: web
+    name: quantum-learning-hub-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_ENGINE
+        value: postgres
+      - key: PG_SSL
+        value: "true"
+      - key: PG_SSL_REJECT_UNAUTHORIZED
+        value: "true"
+      - key: PG_POOL_MAX
+        value: "10"
+      - key: PG_SSL_CA
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: CLIENT_ORIGIN
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: COOKIE_SAME_SITE
+        value: lax
+      - key: STORAGE_DRIVER
+        value: supabase
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: submission-files
+      # Keep code execution disabled until the isolated runner service is deployed
+      - key: CODE_EXECUTION_MODE
+        value: disabled
+      - key: CODE_RUNNER_URL
+        sync: false
+      - key: CODE_RUNNER_TOKEN
+        sync: false
+      - key: SMTP_HOST
+        value: smtp-relay.brevo.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_SECURE
+        value: "false"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: EMAIL_TOKEN_TTL_MIN
+        value: "15"
+      - key: RESET_TOKEN_TTL_MIN
+        value: "15"
