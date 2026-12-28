@@ -1,0 +1,91 @@
+@import 'katex/dist/katex.min.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --theme-bg: #fffdf0;
+  --theme-bg-soft: #fef9c3;
+  --theme-surface: #ffffff;
+  --theme-surface-alt: #fefce8;
+  --theme-primary: #facc15;
+  --theme-primary-hover: #eab308;
+  --theme-primary-strong: #ca8a04;
+  --theme-border: #fde047;
+  --theme-border-subtle: #f5e6a3;
+  --theme-text: #111827;
+  --theme-text-muted: #4b5563;
+  --theme-on-primary: #111827;
+}
+
+.dark {
+  --theme-bg: #100e07;
+  --theme-bg-soft: #1c180b;
+  --theme-surface: #18150b;
+  --theme-surface-alt: #241f10;
+  --theme-primary: #facc15;
+  --theme-primary-hover: #fde047;
+  --theme-primary-strong: #eab308;
+  --theme-border: #854d0e;
+  --theme-border-subtle: #3f3210;
+  --theme-text: #fefce8;
+  --theme-text-muted: #d6c999;
+  --theme-on-primary: #111827;
+}
+
+@layer base {
+  body {
+    @apply font-sans transition-colors duration-200;
+    background-color: var(--theme-bg);
+    color: var(--theme-text);
+  }
+}
+
+/* Custom yellow scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(202, 138, 4, 0.45);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 98, 7, 0.7);
+}
+
+/* KaTeX contrast */
+.dark .katex {
+  color: #fef9c3;
+}
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4rem 0;
+}
+
+.quantum-grid {
+  background-image:
+    radial-gradient(circle at 18% 18%, rgba(250, 204, 21, 0.24), transparent 42%),
+    radial-gradient(circle at 82% 0%, rgba(234, 179, 8, 0.18), transparent 40%),
+    linear-gradient(to right, rgba(202, 138, 4, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(202, 138, 4, 0.08) 1px, transparent 1px);
+  background-size: auto, auto, 36px 36px, 36px 36px;
+}
+
+.glass-card {
+  @apply rounded-2xl border shadow-sm backdrop-blur;
+  background-color: var(--theme-surface);
+  border-color: var(--theme-border-subtle);
+}
+
+.btn-yellow {
+  background-color: var(--theme-primary);
+  color: var(--theme-on-primary);
+}
+.btn-yellow:hover {
+  background-color: var(--theme-primary-hover);
+}
