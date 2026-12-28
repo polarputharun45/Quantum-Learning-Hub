@@ -1,5 +1,7 @@
 {
-  "buildCommand": "npm --prefix client ci && npm --prefix client run build",
+  "framework": "vite",
+  "installCommand": "npm --prefix client ci",
+  "buildCommand": "npm --prefix client run build",
   "outputDirectory": "client/dist",
   "headers": [
     {
@@ -12,6 +14,13 @@
     }
   ],
   "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
+    {
+      "source": "/api/:path*",
+      "destination": "https://quantum-learning-hub.onrender.com/api/:path*"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
   ]
 }
